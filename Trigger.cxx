@@ -22,6 +22,7 @@
 #include "TriggerMap.cxx"
 #include "SignalParser.h"
 #include "LogicFilterTiming.h"
+#include "ScalerData.h"
 
 #define DEBUG_MORE32 0
 
@@ -69,6 +70,10 @@ public:
 	const std::array<uint64_t, 12>& GetBeforeCounts() const { return fTMap.GetBeforeCounts(); }
 	const std::array<uint64_t, 12>& GetAfterCounts() const { return fTMap.GetAfterCounts(); }
 	void SetfnEntryInSubTimeRegion(const std::map<uint32_t, uint32_t>& nEntryInSubTimeRegion);
+	void ConfigureScaler(const Scaler::Options&, const std::map<uint32_t, uint32_t>&);
+	void BeginScalerTf(Scaler::TfRecord& r) { fScalerLayout.Reset(r, fScalerOptions); fScalerRecord = &r; }
+	void EndScalerTf() { fScalerRecord = nullptr; }
+	const Scaler::Layout& GetScalerLayout() const { return fScalerLayout; }
 protected:
 private:
 	using ChannelEntryTable = std::array<std::vector<std::size_t>, 256>;
@@ -103,6 +108,12 @@ private:
 
 	TriggerMap fTMap;
 	SpillGate fSpillGate = SpillGate::Unknown;
+	Scaler::Options fScalerOptions;
+	Scaler::Layout fScalerLayout;
+	Scaler::TfRecord* fScalerRecord = nullptr;
+	std::map<uint32_t, std::pair<uint32_t, uint32_t>> fScalerSubgroupIds;
+	std::map<uint32_t, std::size_t> fScalerSubgroupIndex;
+	std::array<int, 32> fScalerGroupIndex{};
 };
 
 Trigger::Trigger()
@@ -278,6 +289,8 @@ void Trigger::EntryTo(uint32_t group_id, uint32_t subgroup_id, uint32_t iSubTime
 		throw std::invalid_argument("Each subgroup supports exactly 2 inputs; third input rejected");
 	}
 	fEntryIndicesByChannel.clear(); // Registrations changed; rebuild before Mark.
+	if (subgroup_id != SignalParser::NO_SUBGROUP)
+		fScalerSubgroupIds[iSubTimeRegion] = {group_id, subgroup_id};
 	fEntryCh[fem].emplace_back(ch);
 	fEntryChDelay[fem].emplace_back(offset);
 	if(subgroup_id == SignalParser::NO_SUBGROUP){
@@ -340,6 +353,8 @@ void Trigger::EntryTo(uint32_t group_id, uint32_t subgroup_id, uint32_t iSubTime
 
 void Trigger::ClearEntry()
 {
+	fScalerSubgroupIds.clear();
+	fScalerRecord = nullptr;
 	fEntryIndicesByChannel.clear();
 	fEntryCh.clear();
 	fEntryChDelay.clear();
@@ -378,24 +393,73 @@ bool Trigger::CheckEntryFEM(uint32_t fem)
 	return rval;
 }
 
+void Trigger::ConfigureScaler(const Scaler::Options& options,
+                             const std::map<uint32_t, uint32_t>& feChannels)
+{
+    fScalerOptions = options;
+    fScalerRecord = nullptr;
+    fScalerLayout = {};
+    fScalerSubgroupIndex.clear();
+    fScalerGroupIndex.fill(-1);
+    if (!options.enabled) return;
+    if (options.channels) {
+        // Empty until the first TF establishes the per-run FE layout.
+        for (const auto& [fem, n] : feChannels) {
+            if (!n || n > 256) throw std::invalid_argument("Scaler FE channel count must be 1..256");
+            for (uint32_t ch = 0; ch < n; ++ch) fScalerLayout.channels.emplace_back(fem, ch);
+        }
+    }
+    fScalerLayout.BuildIndex();
+    if (options.subgroups) {
+        for (const auto& [internal, ids] : fScalerSubgroupIds) fScalerLayout.subgroups.push_back(ids);
+        std::sort(fScalerLayout.subgroups.begin(), fScalerLayout.subgroups.end());
+        for (const auto& [internal, ids] : fScalerSubgroupIds)
+            fScalerSubgroupIndex[internal] = std::lower_bound(fScalerLayout.subgroups.begin(),
+                fScalerLayout.subgroups.end(), ids) - fScalerLayout.subgroups.begin();
+    }
+    if (options.groups) {
+        for (unsigned bit = 0; bit < 32; ++bit) if (fEntryMask & (uint32_t{1} << bit)) {
+            fScalerGroupIndex[bit] = fScalerLayout.groups.size();
+            fScalerLayout.groups.push_back(bit);
+        }
+    }
+    if (options.triggers) fScalerLayout.triggers = fTMap.GetTriggerIds();
+}
+
 void Trigger::Mark(unsigned char *pdata, int len, int fem, uint32_t type)
 {
     // Decode once per word and visit only registrations for the decoded channel.
     const auto entry = fEntryCh.find(fem);
-    if (entry == fEntryCh.end()) return;
-    const auto& channels = entry->second;
-    const auto& table = fEntryIndicesByChannel.at(fem);
-    const auto& delays = fEntryChDelay.at(fem);
-    const auto& leftWidths = fEntryChLeftWidth.at(fem);
-    const auto& rightWidths = fEntryChRightWidth.at(fem);
-    const auto& markBits = fEntryChBit.at(fem);
-    const auto& subgroups = fEntryChiSubTimeRegion.at(fem);
+    const bool registered = entry != fEntryCh.end();
+    const std::array<int, 256>* countIndex = nullptr;
+    if (fScalerRecord && !fScalerRecord->channels.empty()) {
+        const auto it = fScalerLayout.channelIndex.find(static_cast<uint32_t>(fem));
+        if (it != fScalerLayout.channelIndex.end()) countIndex = &it->second;
+        // FEs absent from scaler-fe-channels are deliberately not counted.
+    }
+    if (!registered && !countIndex) return;
+    static const std::vector<int> emptyInt;
+    static const std::vector<uint32_t> emptyUint;
+    static const ChannelEntryTable emptyTable;
+    const auto& channels = registered ? entry->second : emptyInt;
+    const auto& table = registered ? fEntryIndicesByChannel.at(fem) : emptyTable;
+    const auto& delays = registered ? fEntryChDelay.at(fem) : emptyInt;
+    const auto& leftWidths = registered ? fEntryChLeftWidth.at(fem) : emptyUint;
+    const auto& rightWidths = registered ? fEntryChRightWidth.at(fem) : emptyUint;
+    const auto& markBits = registered ? fEntryChBit.at(fem) : emptyUint;
+    const auto& subgroups = registered ? fEntryChiSubTimeRegion.at(fem) : emptyUint;
     const auto* words = reinterpret_cast<const uint64_t*>(pdata);
 
     const auto markWords = [&](auto unpack, auto tdc, int hitType, bool useRightBoundary) {
         for (std::size_t j = 0; j < len / sizeof(uint64_t); ++j) {
             if (unpack(words[j], &tdc) != hitType) continue;
             if (tdc.ch < 0 || static_cast<std::size_t>(tdc.ch) >= table.size()) continue;
+            if (countIndex) {
+                const int index = (*countIndex)[tdc.ch];
+                if (index >= 0) Scaler::AddSaturating(fScalerRecord->channels[index], 1);
+                else
+                    fScalerRecord->statusFlags |= Scaler::ChannelOutsideLayout;
+            }
             for (std::size_t i : table[tdc.ch]) {
                 const uint32_t leftwidth = leftWidths[i];
                 const uint32_t rightwidth = rightWidths[i];
@@ -436,6 +500,8 @@ void Trigger::Mark(unsigned char *pdata, int len, int fem, uint32_t type)
     } else if (type == SubTimeFrame::TDC64L_V3) {
         markWords([](uint64_t w, TDC64L_V3::tdc64* t) { return TDC64L_V3::Unpack(w, t); },
                   TDC64L_V3::tdc64{}, TDC64L_V3::T_TDC, false);
+    } else if (fScalerRecord) {
+        fScalerRecord->statusFlags |= Scaler::UnsupportedType;
     }
 }
 
@@ -470,6 +536,17 @@ std::vector<uint32_t> *Trigger::Scan(LogicFilterTiming::Frame* timing)
 	fHitTriggerFlags.resize(0);
 
 	const uint32_t enabledTriggerMask = fTMap.GetEnabledTriggerMask(fSpillGate);
+	// Count logical group rising edges, including bin 0 as an edge from OFF.
+	const auto countGroups = [&](uint32_t rising) {
+		while (rising) {
+			const unsigned bit = __builtin_ctz(rising);
+			const int index = fScalerGroupIndex[bit];
+			if (index >= 0) Scaler::AddSaturating(fScalerRecord->groups[index], 1);
+			rising &= rising - 1;
+		}
+	};
+	if (fScalerRecord && fScalerOptions.groups && fTimeRegionSize)
+		countGroups(fTimeRegion[0] & fEntryMask);
 	for (unsigned int i = 0 ; i < fTimeRegionSize - 1; i++) {
 		#if 0
 		if (((fEntryMask & fTimeRegion[i]) != fEntryMask)
@@ -480,6 +557,8 @@ std::vector<uint32_t> *Trigger::Scan(LogicFilterTiming::Frame* timing)
 			const uint32_t prev = fTMap.LookUpTriggerFlags(fTimeRegion[i]);
 			const uint32_t curr = fTMap.LookUpTriggerFlags(fTimeRegion[i + 1]);
 			const uint32_t rawFlags = (curr & ~prev) & enabledTriggerMask;
+			if (fScalerRecord && fScalerOptions.groups)
+				countGroups((fTimeRegion[i + 1] & ~fTimeRegion[i]) & fEntryMask);
 			if (rawFlags != 0) {
 				const uint32_t acceptedFlags = fTMap.ApplyPrescale(rawFlags);
 				if (acceptedFlags != 0) {
@@ -521,8 +600,19 @@ void Trigger::ScanSubTRandMarkMainTR()
 		#endif
 
 		auto& inputs = fSubTimeRegions[iSubTimeRegion];
+		const bool countSubgroup = fScalerRecord && fScalerOptions.subgroups;
+		uint64_t subgroupCount = 0;
+		bool previousLastBit = false;
 		for (std::size_t word = 0; word < inputs[0].size(); ++word) {
 			uint64_t coincidence = inputs[0][word] & inputs[1][word];
+			if (countSubgroup) {
+				const auto remaining = fSubTimeRegionSize - word * 64;
+				const uint64_t valid = remaining >= 64 ? UINT64_MAX : ((uint64_t{1} << remaining) - 1);
+				const uint64_t bits = coincidence & valid;
+				const uint64_t rising = bits & ~((bits << 1) | uint64_t(previousLastBit));
+				subgroupCount += __builtin_popcountll(rising);
+				previousLastBit = (bits >> 63) != 0;
+			}
 			// Reuse the loaded cache lines to reset both inputs for the next HBF.
 			inputs[0][word] = 0;
 			inputs[1][word] = 0;
@@ -533,6 +623,12 @@ void Trigger::ScanSubTRandMarkMainTR()
 				coincidence &= coincidence - 1;
 			}
 		}
+		// Resolve the destination and saturate once per subgroup/HBF, not per word.
+		if (countSubgroup) {
+			Scaler::AddSaturating(
+				fScalerRecord->subgroups.at(fScalerSubgroupIndex.at(iSubTimeRegion)),
+				subgroupCount);
+		}
 		#if DEBUG_MORE32
 		std::cout << "\tDone." << std::endl;
 		#endif
@@ -542,6 +638,9 @@ void Trigger::ScanSubTRandMarkMainTR()
 
 std::vector<uint32_t> *Trigger::Exec(std::vector<struct HBFIndex> &hbf, LogicFilterTiming::Frame* timing)
 {
+	std::array<uint64_t, 12> before, after;
+	const bool countTriggers = fScalerRecord && fScalerOptions.triggers;
+	if (countTriggers) { before = GetBeforeCounts(); after = GetAfterCounts(); }
 	{
 	LogicFilterTiming::Scope timer(timing, LogicFilterTiming::Mark);
 	for (auto &seg : hbf) {
@@ -579,7 +678,16 @@ std::vector<uint32_t> *Trigger::Exec(std::vector<struct HBFIndex> &hbf, LogicFil
 	std::cout << std::endl;
 	#endif
 
-	return Trigger::Scan(timing);
+	auto* result = Trigger::Scan(timing);
+	if (countTriggers) {
+		for (std::size_t i = 0; i < fScalerLayout.triggers.size(); ++i) {
+			const auto id = fScalerLayout.triggers[i];
+			Scaler::AddSaturating(fScalerRecord->before[i], GetBeforeCounts()[id] - before[id]);
+			Scaler::AddSaturating(fScalerRecord->after[i], GetAfterCounts()[id] - after[id]);
+		}
+		Scaler::AddSaturating(fScalerRecord->nAcceptedTriggers, result->size());
+	}
+	return result;
 }
 
 

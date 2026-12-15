@@ -207,12 +207,21 @@ foreach(lvar IN ITEMS
   InputRegister;
 #  AmQStrTdcDqm;
   Scaler;
+  ScalerCollector;
   ScalerSQ)
 
   set(EXEC ${lvar})
   add_executable(${EXEC} 
     ${EXEC}.cxx;
   )
+
+  if(EXEC STREQUAL "LogicFilter")
+    target_sources(${EXEC} PRIVATE ScalerCodec.cxx ScalerOutput.cxx)
+    target_link_libraries(${EXEC} PRIVATE Threads::Threads)
+  endif()
+  if(EXEC STREQUAL "ScalerCollector")
+    target_sources(${EXEC} PRIVATE ScalerCodec.cxx)
+  endif()
 
   target_include_directories(${EXEC} PUBLIC 
     ${Boost_INCLUDE_DIRS};  

@@ -32,6 +32,12 @@ public:
         return fTriggerFlagsLut.empty() ? 0 : fTriggerFlagsLut[value & fInputMask];
     }
     unsigned GetTriggerCount() const { return fDefinitions.size(); }
+    std::vector<uint32_t> GetTriggerIds() const {
+        std::vector<uint32_t> ids;
+        for (const auto& d : fDefinitions) ids.push_back(d.id);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    }
     void Dump() const;
 private:
     struct Definition {

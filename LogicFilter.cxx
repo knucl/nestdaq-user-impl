@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <string>
 #include <chrono>
+#include <memory>
 #include <vector>
 
 #include <unordered_map>
@@ -36,6 +37,10 @@
 #include "SignalParser.cxx"
 #include "KTimer.cxx"
 #include "Trigger.cxx"
+#include "ScalerCodec.h"
+#include "ScalerOutput.h"
+#include "ScalerGate.h"
+#include "ScalerChannelSelection.h"
 
 #define DUMP_FLTDATA 1
 
@@ -61,6 +66,17 @@ struct LogicFilter : fair::mq::Device
 		static constexpr std::string_view ProfileInterval    {"profile-interval-ms"};
 		static constexpr std::string_view SpillGateBit       {"spill-gate-bit"};
 		static constexpr std::string_view SpillGateActiveHigh {"spill-gate-active-high"};
+		static constexpr std::string_view ScalerEnable {"scaler-enable"};
+		static constexpr std::string_view ScalerConfig {"scaler-config-enable"};
+		static constexpr std::string_view ScalerChannel {"scaler-chan-name"};
+		static constexpr std::string_view ScalerChannels {"scaler-channel-mode"};
+		static constexpr std::string_view ScalerFeIds {"scaler-fe-ids"};
+		static constexpr std::string_view ScalerFeChannels {"scaler-fe-channels"};
+		static constexpr std::string_view ScalerSubgroups {"scaler-subgroup-enable"};
+		static constexpr std::string_view ScalerGroups {"scaler-group-enable"};
+		static constexpr std::string_view ScalerTriggers {"scaler-trigger-enable"};
+		static constexpr std::string_view ScalerQueueMiB {"scaler-queue-mib"};
+		static constexpr std::string_view ScalerSendTimeout {"scaler-send-timeout-ms"};
 	};
 
 	struct DataBlock {
@@ -86,6 +102,8 @@ struct LogicFilter : fair::mq::Device
 	}
 
 	void InitTask() override;
+	~LogicFilter() override { fScalerOutput.Stop(); }
+	void ResetTask() override { fScalerOutput.Stop(); fTrig->EndScalerTf(); }
 #if 0
 	void InitTask() override
 	{
@@ -128,6 +146,7 @@ struct LogicFilter : fair::mq::Device
 		fTrig->ResetPrescaleCounters();
 		fGateOn = fGateOff = fGateUnknown = fGateConflict = 0;
 		fGateReport = std::chrono::steady_clock::now();
+		StartScaler();
 	}
 	void PostRun() override;
 
@@ -197,6 +216,23 @@ private:
 	#endif
 
 	std::map<uint32_t, uint32_t> fNEntryInSubTimeRegion_LogicFilter; // key: iSubTR, value: # of signals in iSubTR
+	Scaler::Options fScalerOptions;
+	Scaler::ChannelSelection fScalerSelection;
+	Scaler::TfRecord fTfScaler;
+	Scaler::Output fScalerOutput;
+	bool fScalerConfigEnabled = false, fScalerConfigPending = false;
+	Scaler::ConfigText fScalerConfigText;
+	std::shared_ptr<const std::vector<uint8_t>> fScalerConfigRecord;
+	std::string fScalerChannelName;
+	std::size_t fScalerQueueBytes = 16 * 1024 * 1024;
+	int fScalerSendTimeout = 10;
+	uint64_t fScalerSequence = 0, fScalerRunNumber = 0;
+	uint64_t fScalerReportedLoss = 0;
+	std::chrono::steady_clock::time_point fScalerReportTime;
+	void InitScaler();
+	void StartScaler();
+	void QueueScaler();
+	void ReportScaler(bool force = false);
 };
 
 
@@ -385,6 +421,7 @@ void LogicFilter::InitTask()
 	LOG(info) << "Trigger Expression: " << tx;
 	fTrig->MakeTable(tx);
 	std::cout << "\tMaking table Done." << std::endl;
+	InitScaler();
 
 	#if DUMP_FLTDATA // fileout with file name with timestamp
 	std::time_t t = std::time(nullptr);
@@ -398,6 +435,151 @@ void LogicFilter::InitTask()
 
 
 } // void LogicFilter::InitTask()
+
+void LogicFilter::InitScaler()
+{
+    using opt = OptionKey;
+    const auto get = [&](std::string_view key) { return fConfig->GetProperty<std::string>(key.data()); };
+    const auto boolean = [&](std::string_view key) {
+        const auto value = get(key);
+        if (value != "true" && value != "false") throw std::invalid_argument(std::string(key) + " must be true/false");
+        return value == "true";
+    };
+    fScalerOptions.enabled = boolean(opt::ScalerEnable);
+    // Disabled mode does not require a scaler channel or valid auxiliary settings.
+    if (!fScalerOptions.enabled) { fTrig->ConfigureScaler(fScalerOptions, {}); return; }
+    fScalerConfigEnabled = boolean(opt::ScalerConfig);
+    if (fScalerConfigEnabled) {
+        fScalerConfigText = {get(opt::TriggerSignals), get(opt::TriggerExpression),
+                             get(opt::TriggerWidth), get(opt::SpillGateBit),
+                             get(opt::SpillGateActiveHigh)};
+    }
+    fScalerOptions.subgroups = boolean(opt::ScalerSubgroups);
+    fScalerOptions.groups = boolean(opt::ScalerGroups);
+    fScalerOptions.triggers = boolean(opt::ScalerTriggers);
+    fScalerSelection = {};
+    fScalerSelection.mode = get(opt::ScalerChannels);
+    fScalerOptions.channels = fScalerSelection.mode != "off";
+    if (!fScalerOptions.channels && !fScalerOptions.subgroups &&
+        !fScalerOptions.groups && !fScalerOptions.triggers)
+        throw std::invalid_argument("Enable at least one scaler counter, or disable scaler-enable");
+    fScalerChannelName = get(opt::ScalerChannel);
+    if (!fChannels.count(fScalerChannelName) || GetNumSubChannels(fScalerChannelName) != 1)
+        throw std::invalid_argument("Scaler output requires exactly one subchannel");
+    if (fScalerChannelName == fInputChannelName || fScalerChannelName == fOutputChannelName ||
+        fScalerChannelName == fDQMChannelName)
+        throw std::invalid_argument("Scaler channel must be separate from main/DQM/input");
+    const auto unsignedNumber = [](const std::string& s, int base) -> uint64_t {
+        if (s.empty() || s[0] == '-') throw std::invalid_argument("Invalid unsigned scaler setting");
+        std::size_t used = 0; const auto n = std::stoull(s, &used, base);
+        if (used != s.size()) throw std::invalid_argument("Invalid scaler numeric suffix");
+        return n;
+    };
+    const auto mib = unsignedNumber(get(opt::ScalerQueueMiB), 10);
+    if (!mib || mib > 4096) throw std::invalid_argument("scaler-queue-mib must be 1..4096");
+    fScalerQueueBytes = static_cast<std::size_t>(mib) * 1024 * 1024;
+    const auto timeout = unsignedNumber(get(opt::ScalerSendTimeout), 10);
+    if (!timeout || timeout > 1000) throw std::invalid_argument("scaler-send-timeout-ms must be 1..1000");
+    fScalerSendTimeout = timeout;
+    // Require an unambiguous numeric worker suffix rather than silently using 0.
+    const auto dash = fName.rfind('-');
+    if (dash == std::string::npos) throw std::invalid_argument("Scaler requires device ID ending in -NUMBER");
+    const auto worker = unsignedNumber(fName.substr(dash + 1), 10);
+    if (worker > UINT32_MAX) throw std::invalid_argument("Scaler worker ID too large");
+    fId = worker;
+    std::map<uint32_t, uint32_t> feChannels;
+    if (fScalerOptions.channels) {
+        std::istringstream input(get(opt::ScalerFeChannels));
+        std::string token;
+        while (input >> token) {
+            const auto colon = token.find(':');
+            if (colon == std::string::npos) throw std::invalid_argument("scaler-fe-channels syntax: FEM:COUNT ...");
+            const auto fem = unsignedNumber(token.substr(0, colon), 0);
+            const auto n = unsignedNumber(token.substr(colon + 1), 10);
+            if (fem > UINT32_MAX || !n || n > 256 || !feChannels.emplace(fem, n).second)
+                throw std::invalid_argument("Invalid/duplicate scaler FE layout");
+        }
+    }
+    if (fScalerOptions.channels) {
+        std::istringstream input(get(opt::ScalerFeIds));
+        std::string token;
+        while (input >> token) {
+            const auto id = unsignedNumber(token, 0);
+            if (id > UINT32_MAX || !fScalerSelection.selected.insert(id).second)
+                throw std::invalid_argument("Invalid/duplicate scaler-fe-ids");
+        }
+    }
+    fScalerSelection.overrides = feChannels;
+    fScalerSelection.Validate();
+    fTrig->ConfigureScaler(fScalerOptions, {});
+    const auto& layout = fTrig->GetScalerLayout();
+    LOG(info) << "Scaler layout: channels=" << layout.channels.size() << " subgroups=" << layout.subgroups.size()
+              << " groups=" << layout.groups.size() << " triggers=" << layout.triggers.size();
+    for (std::size_t i = 0; i < layout.channels.size(); ++i)
+        LOG(info) << "Scaler channel[" << i << "] FEM=0x" << std::hex << layout.channels[i].first
+                  << std::dec << " ch=" << layout.channels[i].second;
+    for (std::size_t i = 0; i < layout.subgroups.size(); ++i)
+        LOG(info) << "Scaler subgroup[" << i << "]=" << layout.subgroups[i].first << '-' << layout.subgroups[i].second;
+    for (std::size_t i = 0; i < layout.groups.size(); ++i) LOG(info) << "Scaler group[" << i << "]=" << layout.groups[i];
+    for (std::size_t i = 0; i < layout.triggers.size(); ++i) LOG(info) << "Scaler trigger[" << i << "]=" << layout.triggers[i];
+}
+
+void LogicFilter::StartScaler()
+{
+    if (!fScalerOptions.enabled) return;
+    fScalerSelection.Reset();
+    fTrig->ConfigureScaler(fScalerOptions, {});
+    const auto text = fConfig->GetProperty<std::string>("run_number");
+    if (text.empty() || text[0] == '-') throw std::invalid_argument("Invalid scaler run_number");
+    std::size_t used = 0; fScalerRunNumber = std::stoull(text, &used);
+    if (used != text.size()) throw std::invalid_argument("Invalid scaler run_number suffix");
+    fScalerSequence = fScalerReportedLoss = 0;
+    fScalerConfigPending = fScalerConfigEnabled;
+    std::atomic_store(&fScalerConfigRecord, std::shared_ptr<const std::vector<uint8_t>>{});
+    fScalerReportTime = std::chrono::steady_clock::now();
+    fScalerOutput.Start(fScalerQueueBytes, [this, sentConfig = !fScalerConfigEnabled](const std::vector<uint8_t>& data) mutable {
+        const auto send = [this](const std::vector<uint8_t>& bytes) {
+            auto msg = fTransportFactory->CreateMessage(bytes.size());
+            std::memcpy(msg->GetData(), bytes.data(), bytes.size());
+            return Send(msg, fScalerChannelName, 0, fScalerSendTimeout) >= 0;
+        };
+        if (!sentConfig) {
+            const auto config = std::atomic_load(&fScalerConfigRecord);
+            if (!config || !send(*config)) return false;
+            sentConfig = true;
+        }
+        return send(data);
+    });
+}
+
+void LogicFilter::ReportScaler(bool force)
+{
+    if (!fScalerOptions.enabled) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto s = fScalerOutput.GetStats();
+    const auto lost = s.dropped + s.failed;
+    const bool firstLoss = lost && !fScalerReportedLoss;
+    if (!force && !firstLoss && now - fScalerReportTime < std::chrono::seconds(5)) return;
+    if (lost) LOG(warn) << "Scaler output LOSS: queued=" << s.queued << " sent=" << s.sent
+                       << " dropped=" << s.dropped << " send-failed=" << s.failed << " exceptions=" << s.errors;
+    else LOG(info) << "Scaler output: queued=" << s.queued << " sent=" << s.sent << " lost=0";
+    fScalerReportedLoss = lost; fScalerReportTime = now;
+}
+
+void LogicFilter::QueueScaler()
+{
+    fTrig->EndScalerTf();
+    if (fScalerConfigPending) {
+        auto cfg = Scaler::EncodeConfig(fScalerRunNumber, fId, fTrig->GetScalerLayout(),
+                                        fScalerOptions, fScalerConfigText);
+        std::atomic_store(&fScalerConfigRecord,
+                          std::make_shared<const std::vector<uint8_t>>(std::move(cfg)));
+        fScalerConfigPending = false;
+    }
+    auto data = Scaler::Encode(fTfScaler);
+    fScalerOutput.TryEnqueue(std::move(data));
+    ReportScaler();
+}
 
 bool LogicFilter::CheckData(fair::mq::MessagePtr &msg)
 {
@@ -1243,6 +1425,37 @@ bool LogicFilter::ConditionalRun()
 			}
 		}
 		MakeBlockMap(inParts, block_map);
+		if (block_map.empty()) {
+			LOG(error) << "No STF blocks in input TF";
+			return true;
+		}
+		if (fScalerOptions.enabled) {
+			std::map<uint32_t, uint32_t> receivedFes;
+			for (const auto& part : block_map) {
+				if (part.empty()) continue;
+				const auto& b = part.front();
+				const auto inserted = receivedFes.emplace(b.femId, b.Type);
+				if (!inserted.second && inserted.first->second != b.Type)
+					throw std::runtime_error("Conflicting FEM types within TF");
+			}
+			const auto* scalerTf = reinterpret_cast<const TimeFrame::Header*>(inParts[i_tf_msg_index].GetData());
+			if (fScalerSelection.Observe(receivedFes, scalerTf->type & TimeFrame::TF_INCOMPLETE)) {
+				fTrig->ConfigureScaler(fScalerOptions, fScalerSelection.counts);
+				const auto& layout = fTrig->GetScalerLayout();
+				LOG(info) << "Scaler channel layout frozen: " << layout.channels.size() << " channels";
+				for (std::size_t j = 0; j < layout.channels.size(); ++j)
+					LOG(info) << "Scaler channel[" << j << "] FEM=" << layout.channels[j].first
+					          << " ch=" << layout.channels[j].second;
+			}
+			fTfScaler.runNumber = fScalerRunNumber;
+			fTfScaler.workerSequence = fScalerSequence++;
+			fTfScaler.workerId = fId;
+			fTfScaler.tfId = tf_tf_id;
+			fTrig->BeginScalerTf(fTfScaler);
+			if (fScalerSelection.Missing(receivedFes)) fTfScaler.statusFlags |= Scaler::SelectedFeMissing;
+			const auto* tf = reinterpret_cast<const TimeFrame::Header*>(inParts[i_tf_msg_index].GetData());
+			if (tf->type & TimeFrame::TF_INCOMPLETE) fTfScaler.statusFlags |= Scaler::InputIncomplete;
+		}
 
 		#if 0 //BlockMap  check
 		if (fKt2->Check()) {
@@ -1269,6 +1482,24 @@ bool LogicFilter::ConditionalRun()
 
 		if (timing) timing->us[LogicFilterTiming::Input] =
 			LogicFilterTiming::Microseconds(sw_start, LogicFilterTiming::Clock::now());
+		if (fScalerOptions.enabled) {
+			for (const auto& blocks : block_map)
+				if (blocks.size() != block_map[0].size())
+					fTfScaler.statusFlags |= Scaler::BlockCountMismatch;
+			Scaler::GateSummary summary;
+			std::set<uint32_t> expected;
+			for (const auto& blocks : block_map) {
+				if (!blocks.empty()) expected.insert(blocks.front().femId);
+				for (std::size_t i = 0; i < bsize_min; ++i) {
+					const auto& b = blocks[i];
+					if (b.msg_index < 0 || static_cast<std::size_t>(b.msg_index) >= inParts.Size()) continue;
+					const auto& part = inParts.At(b.msg_index);
+					summary.AddPart(b.femId, part->GetData(), part->GetSize(), b.Type,
+						tf_tf_id, fSpillGateBit, fSpillGateActiveHigh);
+				}
+			}
+			summary.Finish(fTfScaler, expected);
+		}
 		// Trigger processing in unit of HBF
 		std::vector< std::vector<uint32_t> > fltdata;
 		std::vector< std::vector<uint32_t> > fltTriggerFlags;
@@ -1329,6 +1560,9 @@ bool LogicFilter::ConditionalRun()
 			totalhits += nhits;
 			}
 		}
+		// Always enqueue a scaler record, including TFs with no accepted triggers.
+		// Do this before normal output construction/suppression and blocking sends.
+		if (fScalerOptions.enabled) QueueScaler();
 
 		{
 		LogicFilterTiming::Scope timer(timing, LogicFilterTiming::Dump);
@@ -1665,6 +1899,11 @@ bool LogicFilter::ConditionalRun()
 
 void LogicFilter::PostRun()
 {
+	fTrig->EndScalerTf();
+	if (fScalerOptions.enabled) {
+		fScalerOutput.Stop();
+		ReportScaler(true);
+	}
 	fProfile.Report(fName, true);
 	ReportSpillGate();
 	LOG(info) << "Post Run";
@@ -1750,6 +1989,17 @@ void addCustomOptions(bpo::options_description& options)
 		(opt::SpillGateActiveHigh.data(),
 			bpo::value<std::string>()->default_value("true"),
 			"true: flag=1 is spill ON; false: flag=0 is spill ON")
+		(opt::ScalerEnable.data(), bpo::value<std::string>()->default_value("false"), "Enable TF scaler output")
+		(opt::ScalerConfig.data(), bpo::value<std::string>()->default_value("false"), "Send SCLCONF before SCLDATA for ScalerCollector")
+		(opt::ScalerChannel.data(), bpo::value<std::string>()->default_value("scaler"), "Dedicated scaler channel")
+		(opt::ScalerChannels.data(), bpo::value<std::string>()->default_value("off"), "Channel counting: off/selected/all")
+		(opt::ScalerFeIds.data(), bpo::value<std::string>()->default_value(""), "Selected scaler FE IDs: FEM ...")
+		(opt::ScalerFeChannels.data(), bpo::value<std::string>()->default_value(""), "Optional channel-count overrides: FEM:COUNT ...")
+		(opt::ScalerSubgroups.data(), bpo::value<std::string>()->default_value("false"), "Count subgroup rising edges")
+		(opt::ScalerGroups.data(), bpo::value<std::string>()->default_value("false"), "Count group rising edges")
+		(opt::ScalerTriggers.data(), bpo::value<std::string>()->default_value("true"), "Count before/after prescale and accepted records")
+		(opt::ScalerQueueMiB.data(), bpo::value<std::string>()->default_value("16"), "Bounded scaler queue MiB (1..4096)")
+		(opt::ScalerSendTimeout.data(), bpo::value<std::string>()->default_value("10"), "Scaler send timeout ms (1..1000)")
 
     		;
 }
